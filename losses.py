@@ -4,13 +4,6 @@
 import torch
 from torch.nn import functional as F
 import numpy as np
-import numpy as np
-from matplotlib import cm
-import matplotlib.pyplot as plt
-import numpy as np
-import cv2
-from PIL import Image 
-import cv2
 import torch.nn as nn
 from models.evd import EVD
 from models.slkd import DistillKL_logit_stand
@@ -29,17 +22,15 @@ def get_current_consistency_weight(epoch, consistency = 10, consistency_rampup =
     return consistency * sigmoid_rampup(epoch, consistency_rampup)
   
 def bce_loss(y_pred, y_label):
-    y_truth_tensor = torch.FloatTensor(y_pred.size())
-    y_truth_tensor.fill_(y_label)
-    y_truth_tensor = y_truth_tensor.to(y_pred.get_device())
+    y_truth_tensor = torch.full_like(y_pred, float(y_label))
     return nn.BCEWithLogitsLoss()(y_pred, y_truth_tensor)
 
 
 def dice_loss(input, target):
     """soft dice loss"""
     eps = 1e-7
-    iflat = input.view(-1)
-    tflat = target.view(-1)
+    iflat = input.reshape(-1)
+    tflat = target.reshape(-1)
     intersection = (iflat * tflat).sum()
 
     return 1 - 2. * intersection / ((iflat ** 2).sum() + (tflat ** 2).sum() + eps)
@@ -124,12 +115,12 @@ def unet_Co_loss_divide(config, batch_pred_full, content_full, batch_y, batch_pr
     loss_dict['net_dc_loss']  = dice_loss(batch_pred_full[:, 0], batch_y[:, 0])  # whole tumor
     loss_dict['snfh_dc_loss'] = dice_loss(batch_pred_full[:, 1], batch_y[:, 1])  # tumore core
     loss_dict['et_dc_loss']  = dice_loss(batch_pred_full[:, 2], batch_y[:, 2])  # enhance tumor
-    loss_dict['bg_dc_loss']  = dice_loss(batch_pred_full[:, 3], batch_y[:, 3])  # enhance tumor
+    loss_dict['bg_dc_loss']  = dice_loss(batch_pred_full[:, 3], batch_y[:, 3])  # background
     
     loss_dict['net_miss_dc_loss']  = dice_loss(batch_pred_missing[:, 0], batch_y[:, 0])  # whole tumor
     loss_dict['snfh_miss_dc_loss'] = dice_loss(batch_pred_missing[:, 1], batch_y[:, 1])  # tumore core
     loss_dict['et_miss_dc_loss']  = dice_loss(batch_pred_missing[:, 2], batch_y[:, 2])  # enhance tumor
-    loss_dict['bg_miss_dc_loss']  = dice_loss(batch_pred_full[:, 3], batch_y[:, 3])  # enhance tumor
+    loss_dict['bg_miss_dc_loss']  = dice_loss(batch_pred_missing[:, 3], batch_y[:, 3])  # background
 
     ## Dice loss predictions
     loss_dict['loss_dc'] = loss_dict['net_dc_loss'] + loss_dict['snfh_dc_loss'] + loss_dict['et_dc_loss'] + loss_dict['bg_dc_loss']
@@ -139,7 +130,7 @@ def unet_Co_loss_divide(config, batch_pred_full, content_full, batch_y, batch_pr
     loss_dict['net_mse_loss']  = F.mse_loss(batch_pred_full[:, 0], batch_pred_missing[:, 0], reduction='mean') 
     loss_dict['snfh_mse_loss'] = F.mse_loss(batch_pred_full[:, 1], batch_pred_missing[:, 1], reduction='mean') 
     loss_dict['et_mse_loss']  = F.mse_loss(batch_pred_full[:, 2], batch_pred_missing[:, 2], reduction='mean') 
-    loss_dict['bg_mse_loss']  = dice_loss(batch_pred_full[:, 3], batch_y[:, 3])  # enhance tumor
+    loss_dict['bg_mse_loss'] = F.mse_loss(batch_pred_full[:, 3], batch_pred_missing[:, 3])
     loss_dict['consistency_loss'] = loss_dict['net_mse_loss'] + loss_dict['snfh_mse_loss'] + loss_dict['et_mse_loss'] + loss_dict['bg_mse_loss']
     
     ## Content loss

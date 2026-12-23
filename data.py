@@ -9,7 +9,85 @@ import torch
 from torch.utils.data import Dataset, DataLoader
 import random
 
-class Brats2018(Dataset):
+class _VolumeDataset(Dataset):
+    def aug_sample(self, volumes, mask):
+        """
+            Args:
+                volumes: list of array, [h, w, d]
+                mask: array [h, w, d], segmentation volume
+            Ret: x, y: [channel, h, w, d]
+
+        """
+        x = np.stack(volumes, axis=0)       # [N, H, W, D]
+        y = np.expand_dims(mask, axis=0)    # [channel, h, w, d]
+
+        if self.train:
+            # crop volume
+            x, y = self.random_crop(x, y)
+            if random.random() < 0.5:
+                x = np.flip(x, axis=1)
+                y = np.flip(y, axis=1)
+            if random.random() < 0.5:
+                x = np.flip(x, axis=2)
+                y = np.flip(y, axis=2)
+            if random.random() < 0.5:
+                x = np.flip(x, axis=3)
+                y = np.flip(y, axis=3)
+        else:
+            x, y = self.center_crop(x, y)
+
+        return x, y
+
+    def random_crop(self, x, y):
+        """
+        Args:
+            x: 4d array, [channel, h, w, d]
+        """
+        crop_size = self.crop_size
+        height, width, depth = x.shape[-3:]
+        sx = random.randint(0, height - crop_size[0])
+        sy = random.randint(0, width - crop_size[1])
+        sz = random.randint(0, depth - crop_size[2])
+        crop_volume = x[:, sx:sx + crop_size[0], sy:sy + crop_size[1], sz:sz + crop_size[2]]
+        crop_seg = y[:, sx:sx + crop_size[0], sy:sy + crop_size[1], sz:sz + crop_size[2]]
+
+        return crop_volume, crop_seg
+
+    def center_crop(self, x, y):
+        crop_size = self.crop_size
+        height, width, depth = x.shape[-3:]
+        sx = (height - crop_size[0]) // 2
+        sy = (width - crop_size[1]) // 2
+        sz = (depth - crop_size[2]) // 2
+        crop_volume = x[:, sx:sx + crop_size[0], sy:sy + crop_size[1], sz:sz + crop_size[2]]
+        crop_seg = y[:, sx:sx + crop_size[0], sy:sy + crop_size[1], sz:sz + crop_size[2]]
+
+        return crop_volume, crop_seg
+
+    def normlize(self, x):
+        span = x.max() - x.min()
+        return (x - x.min()) / span if span else np.zeros_like(x)
+
+
+    def normlize_brain(self, x, epsilon=1e-8):
+        average        = x[np.nonzero(x)].mean()
+        std            = x[np.nonzero(x)].std() + epsilon
+        mask           = x>0
+        sub_mean       = np.where(mask, x-average, x)
+        x_normalized   = np.where(mask, sub_mean/std, x)
+        return x_normalized
+
+def split_dataset(data_root, test_p):
+    patients_dir = glob.glob(os.path.join(data_root, "*GG", "Brats18*"))
+    patients_dir.sort()
+    N = int(len(patients_dir)*test_p)
+    train_patients_list =  patients_dir[N:]
+    val_patients_list   =  patients_dir[:N]
+
+    return train_patients_list, val_patients_list
+
+
+class Brats2018(_VolumeDataset):
 
     def __init__(self, patients_dir, crop_size, modes, train=True, normalization = True, dataset='brats'):
         self.patients_dir = patients_dir
@@ -51,12 +129,12 @@ class Brats2018(Dataset):
             wt_volume = ((seg_volume ==1)|(seg_volume==2)|(seg_volume==4)).astype('uint8')# peritumoral edema ED
             tc_volume = ((seg_volume == 1)|(seg_volume==4)).astype('uint8') # enhancing tumor core NET
             et_volume = ((seg_volume == 4)).astype('uint8') # enhancing tumor ET
-            bg_volume = ((seg_volume == 0)).astype('uint8')
+            bg_volume = (seg_volume == 0).astype('uint8')
         elif self.dataset == 'brats':
             wt_volume = ((seg_volume ==1)|(seg_volume==2)|(seg_volume==3)).astype('uint8')# peritumoral edema ED
             tc_volume = ((seg_volume == 1)|(seg_volume==3)).astype('uint8') # enhancing tumor core NET
-            et_volume = ((seg_volume == 3)).astype('uint8') # enhancing tumor ET
-            bg_volume = ((seg_volume == 0)).astype('uint8')
+            et_volume = (seg_volume == 3).astype('uint8')
+            bg_volume = np.isin(seg_volume, [0, 4]).astype('uint8')
         
         seg_volume = [wt_volume, tc_volume, et_volume, bg_volume]
         seg_volume = np.concatenate(seg_volume, axis=0).astype("float32")
@@ -64,7 +142,7 @@ class Brats2018(Dataset):
         return (torch.tensor(volume.copy(), dtype=torch.float),
                 torch.tensor(seg_volume.copy(), dtype=torch.float))
 
-class Brats2018_divide(Dataset):
+class Brats2018_divide(_VolumeDataset):
 
     def __init__(self, patients_dir, crop_size, modes, train=True, normalization = True, dataset='brats'):
         self.patients_dir = patients_dir
@@ -106,12 +184,12 @@ class Brats2018_divide(Dataset):
             net_volume = ((seg_volume ==1)).astype('uint8')# peritumoral edema ED
             snfh_volume = ((seg_volume == 2)).astype('uint8') # enhancing tumor core NET
             et_volume = ((seg_volume == 4)).astype('uint8') # enhancing tumor ET
-            bg_volume = ((seg_volume == 0)).astype('uint8')
+            bg_volume = (seg_volume == 0).astype('uint8')
         elif self.dataset == 'brats':
             net_volume = ((seg_volume ==1)).astype('uint8')# peritumoral edema ED
             snfh_volume = ((seg_volume == 2)).astype('uint8') # enhancing tumor core NET
-            et_volume = ((seg_volume == 3)).astype('uint8') # enhancing tumor ET
-            bg_volume = ((seg_volume == 0)).astype('uint8')
+            et_volume = (seg_volume == 3).astype('uint8')
+            bg_volume = np.isin(seg_volume, [0, 4]).astype('uint8')
         
         seg_volume = [net_volume, snfh_volume, et_volume, bg_volume]
         seg_volume = np.concatenate(seg_volume, axis=0).astype("float32")
@@ -119,130 +197,43 @@ class Brats2018_divide(Dataset):
         return (torch.tensor(volume.copy(), dtype=torch.float),
                 torch.tensor(seg_volume.copy(), dtype=torch.float))
 
-    def aug_sample(self, volumes, mask):
-        """
-            Args:
-                volumes: list of array, [h, w, d]
-                mask: array [h, w, d], segmentation volume
-            Ret: x, y: [channel, h, w, d]
 
-        """
-        x = np.stack(volumes, axis=0)       # [N, H, W, D]
-        y = np.expand_dims(mask, axis=0)    # [channel, h, w, d]
+def make_loader(config, split, *, divide=True):
+    """Build only the requested split, with one case per evaluation batch."""
+    if split not in {'train', 'val', 'test'}:
+        raise ValueError(split)
+    dataset = config['dataset']
+    expected = {'brats': ['t2f', 't1n', 't1c', 't2w'],
+                'fets': ['flair', 't1', 't1ce', 't2']}[dataset]
+    if config['modalities'] != expected:
+        raise ValueError(f"Input channels must be ordered as {expected}")
+    prefix = {'fets': 'FeTS', 'brats': 'BraTS'}[dataset]
+    root = config['path_to_data']
+    seen = set()
+    splits = {}
+    for key in ('train', 'val', 'test'):
+        paths = sorted(p for p in glob.glob(os.path.join(root, key, prefix + '*'))
+                       if os.path.isdir(p))
+        ids = {os.path.basename(p) for p in paths}
+        if seen & ids:
+            raise ValueError("Subject IDs overlap across train, val or test")
+        seen.update(ids)
+        splits[key] = paths
+    if not splits[split]:
+        raise ValueError(f"No subjects in {root}/{split}")
+    training = split == 'train'
+    cls = Brats2018_divide if divide else Brats2018
+    cases = cls(splits[split], tuple(config['inputshape']), expected,
+                train=training, dataset=dataset)
+    return DataLoader(cases, batch_size=int(config['batch_size_tr']) if training else 1,
+                      num_workers=int(config.get('workers', 4)), pin_memory=torch.cuda.is_available(),
+                      shuffle=training)
 
-        if self.train:
-            # crop volume
-            x, y = self.random_crop(x, y)
-            if random.random() < 0.5:
-                x = np.flip(x, axis=1)
-                y = np.flip(y, axis=1)
-            if random.random() < 0.5:
-                x = np.flip(x, axis=2)
-                y = np.flip(y, axis=2)
-            if random.random() < 0.5:
-                x = np.flip(x, axis=3)
-                y = np.flip(y, axis=3)
-        else:
-            x, y = self.center_crop(x, y)
 
-        return x, y
-
-    def random_crop(self, x, y):
-        """
-        Args:
-            x: 4d array, [channel, h, w, d]
-        """
-        crop_size = self.crop_size
-        height, width, depth = x.shape[-3:]
-        sx = random.randint(0, height - crop_size[0] - 1)
-        sy = random.randint(0, width - crop_size[1] - 1)
-        sz = random.randint(0, depth - crop_size[2] - 1)
-        crop_volume = x[:, sx:sx + crop_size[0], sy:sy + crop_size[1], sz:sz + crop_size[2]]
-        crop_seg = y[:, sx:sx + crop_size[0], sy:sy + crop_size[1], sz:sz + crop_size[2]]
-
-        return crop_volume, crop_seg
-
-    def center_crop(self, x, y):
-        crop_size = self.crop_size
-        height, width, depth = x.shape[-3:]
-        sx = (height - crop_size[0] - 1) // 2
-        sy = (width - crop_size[1] - 1) // 2
-        sz = (depth - crop_size[2] - 1) // 2
-        crop_volume = x[:, sx:sx + crop_size[0], sy:sy + crop_size[1], sz:sz + crop_size[2]]
-        crop_seg = y[:, sx:sx + crop_size[0], sy:sy + crop_size[1], sz:sz + crop_size[2]]
-
-        return crop_volume, crop_seg
-
-    def normlize(self, x):
-        return (x - x.min()) / (x.max() - x.min())
-    
-    
-    def normlize_brain(self, x, epsilon=1e-8):
-        average        = x[np.nonzero(x)].mean()
-        std            = x[np.nonzero(x)].std() + epsilon
-        mask           = x>0
-        sub_mean       = np.where(mask, x-average, x)
-        x_normalized   = np.where(mask, sub_mean/std, x)
-        return x_normalized
-
-def split_dataset(data_root, test_p):
-    patients_dir = glob.glob(os.path.join(data_root, "*GG", "Brats18*"))
-    patients_dir.sort()
-    N = int(len(patients_dir)*test_p)
-    train_patients_list =  patients_dir[N:]
-    val_patients_list   =  patients_dir[:N]
-
-    return train_patients_list, val_patients_list
-    
 def make_data_loaders(config):
-    if config['dataset'] == 'fets':
-        train_list = glob.glob(os.path.join(config['path_to_data'], 'train', 'FeTS*'))
-        val_list = glob.glob(os.path.join(config['path_to_data'], 'test', 'FeTS*'))
-    elif config['dataset'] == 'brats':
-        train_list = glob.glob(os.path.join(config['path_to_data'], 'train', 'BraTS*'))
-        val_list = glob.glob(os.path.join(config['path_to_data'], 'test', 'BraTS*'))
-    crop_size = np.zeros((3))
-    crop_size[0] = config['inputshape'][0]
-    crop_size[1] = config['inputshape'][1]      
-    crop_size[2] = config['inputshape'][2]
-    crop_size    = crop_size.astype(np.uint16)
-    crop_size    = (160, 192, 128)
-    train_ds = Brats2018(train_list, crop_size=crop_size, modes=config['modalities'], train=True, dataset=config['dataset'])
-    val_ds = Brats2018(val_list, crop_size=crop_size, modes=config['modalities'], train=False, dataset=config['dataset'])
-    loaders = {}
-    loaders['train'] = DataLoader(train_ds, batch_size=int(config['batch_size_tr']),
-                                  num_workers=4,
-                                  pin_memory=True,
-                                  shuffle=True)
-    loaders['eval'] = DataLoader(val_ds, batch_size=int(config['batch_size_va']),
-                                  num_workers=4,
-                                  pin_memory=True,
-                                  shuffle=False)
-    return loaders
+    return {'train': make_loader(config, 'train', divide=False),
+            'eval': make_loader(config, 'val', divide=False)}
+
 
 def make_data_loaders_divide(config):
-    if config['dataset'] == 'fets':
-        train_list = glob.glob(os.path.join(config['path_to_data'], 'train', 'FeTS*'))
-        val_list = glob.glob(os.path.join(config['path_to_data'], 'test', 'FeTS*'))
-    elif config['dataset'] == 'brats':
-        train_list = glob.glob(os.path.join(config['path_to_data'], 'train', 'BraTS*'))
-        val_list = glob.glob(os.path.join(config['path_to_data'], 'test', 'BraTS*'))
-    crop_size = np.zeros((3))
-    crop_size[0] = config['inputshape'][0]
-    crop_size[1] = config['inputshape'][1]      
-    crop_size[2] = config['inputshape'][2]
-    crop_size    = crop_size.astype(np.uint16)
-    crop_size    = (160, 192, 128)
-    train_ds = Brats2018_divide(train_list, crop_size=crop_size, modes=config['modalities'], train=True, dataset=config['dataset'])
-    val_ds = Brats2018_divide(val_list, crop_size=crop_size, modes=config['modalities'], train=False, dataset=config['dataset'])
-    loaders = {}
-    loaders['train'] = DataLoader(train_ds, batch_size=int(config['batch_size_tr']),
-                                  num_workers=4,
-                                  pin_memory=True,
-                                  shuffle=True)
-    loaders['eval'] = DataLoader(val_ds, batch_size=int(config['batch_size_va']),
-                                  num_workers=4,
-                                  pin_memory=True,
-                                  shuffle=False)
-    return loaders
-
+    return {'train': make_loader(config, 'train'), 'eval': make_loader(config, 'val')}

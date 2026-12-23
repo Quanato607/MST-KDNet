@@ -24,7 +24,7 @@ masks_test = [[False, False, False, True], [False, True, False, False], [False, 
 
 mask_name = ['t2', 't1', 't1c', 'flair',
             't1t2', 't1cet1', 'flairt1ce', 't1cet2', 'flairt2', 'flairt1',
-            'flairt1cet1', 'flairt1cet2', 'flairt1t2', 't1cet1cet2',
+            'flairt1cet1', 'flairt1cet2', 'flairt1t2', 't1t1cet2',
             'flairt1cet1t2']
 
 ## Main section

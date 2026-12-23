@@ -141,13 +141,13 @@ def evaluate_sample(batch_pred_full, batch_pred_missing, batch_y):
     
     metric_full  = eval_metrics(gt_nii, pred_nii_full)
     metric_miss  = eval_metrics(gt_nii, pred_nii_miss)
-    hd95_full = measure_hd95(gt_nii, pred_nii_full)
-    hd95_miss = measure_hd95(gt_nii, pred_nii_miss)
+    hd95_full = measure_hd95(batch_pred_full, batch_y)
+    hd95_miss = measure_hd95(batch_pred_missing, batch_y)
     return metric_full, metric_miss , hd95_full, hd95_miss
 
 def load_old_model(model_full, model_missing, d_style, optimizer, saved_model_path):
     print(f"Constructing model from saved file: {saved_model_path}")
-    checkpoint = torch.load(saved_model_path)
+    checkpoint = torch.load(saved_model_path, map_location='cpu', weights_only=True)
     model_full.load_state_dict(checkpoint["model_full"])
     model_missing.load_state_dict(checkpoint["model_missing"])
     optimizer.load_state_dict(checkpoint["optimizer"])

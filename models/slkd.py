@@ -13,7 +13,7 @@ class DistillKL(nn.Module):
         super(DistillKL, self).__init__()
 
     def forward(self, y_s, y_t, temp):
-        T = temp.cuda()
+        T = torch.as_tensor(temp, dtype=torch.float32, device=y_s.device)
         KD_loss = 0
         KD_loss += nn.KLDivLoss(reduction='batchmean')(F.log_softmax(y_s/T, dim=1),
                                                         F.softmax(y_t/T, dim=1)) * T * T
@@ -25,7 +25,7 @@ class DistillKL_logit_stand(nn.Module):
         super(DistillKL_logit_stand, self).__init__()
 
     def forward(self, y_s, y_t, temp):
-        T = torch.tensor(temp, dtype=torch.float32).cuda() if isinstance(temp, int) else temp.cuda()
+        T = torch.as_tensor(temp, dtype=torch.float32, device=y_s.device)
         KD_loss = 0
         KD_loss += nn.KLDivLoss(reduction='batchmean')(F.log_softmax(normalize(y_s)/T, dim=1),
                                                             F.softmax(normalize(y_t)/T, dim=1)) * T * T

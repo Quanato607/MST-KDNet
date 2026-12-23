@@ -1,271 +1,90 @@
-import yaml
-from data import make_data_loaders_divide
-from models import build_MSTKDNet, build_MSTKDNet_wo_gsm
-from models.discriminator import get_style_discriminator
-from solver import make_optimizer_double
-from losses import get_losses_divide, bce_loss, Dice, get_current_consistency_weight
-import os
-import torch
-import torch.optim as optim
-import torch.nn.functional as F
-from utils import *
-import nibabel as nib
+"""Train the full MST-KDNet and select checkpoints on validation subjects only."""
+import argparse
+import random
 import numpy as np
-from tqdm import tqdm
-import logging
+import torch
+from data import make_data_loaders_divide
+from losses import bce_loss, get_losses_divide
+from models import build_MSTKDNet
+from models.discriminator import get_style_discriminator
+from protocol import evaluate, masked, read_config
+from solver import make_optimizer_double
 
-a=["flair",'t1','t1ce','t2']
-masks_test = [[False, False, False, True], [False, True, False, False], [False, False, True, False], [True, False, False, False],
-         [False, True, False, True], [False, True, True, False], [True, False, True, False], [False, False, True, True], [True, False, False, True], [True, True, False, False],
-         [True, True, True, False], [True, False, True, True], [True, True, False, True], [False, True, True, True],
-         [True, True, True, True]]
 
-mask_name = ['t2', 't1', 't1c', 'flair',
-            't1t2', 't1cet1', 'flairt1ce', 't1cet2', 'flairt2', 'flairt1',
-            'flairt1cet1', 'flairt1cet2', 'flairt1t2', 't1cet1cet2',
-            'flairt1cet1t2']
+def train_step(config, teacher, student, discriminator, opt, opt_d, losses, epoch, x, y):
+    opt.zero_grad()
+    opt_d.zero_grad()
+    full, sf, cf, uf, af, gf, lf = teacher(x)
+    miss, sm, cm, um, am, gm, lm = student(masked(x, random.randrange(15)))
+    co = losses['co_loss'](config, full, cf, y, miss, cm, sf, sm, epoch)['loss_Co']
+    transfer = (0.2 * losses['unetr_loss'](uf, um)
+                + 1e8 * losses['evd_loss'](af, am)
+                + losses['slkd_loss'](lf, lm, temp=7))
+    style = losses['gsm_loss'](gf, gm)
+    discriminator.requires_grad_(False)
+    adv = bce_loss(discriminator(sm), 0)
+    loss = co + transfer + style + 0.0002 * adv
+    loss.backward()
+    discriminator.requires_grad_(True)
+    disc_loss = bce_loss(discriminator(sf.detach()), 0) + bce_loss(discriminator(sm.detach()), 1)
+    disc_loss.backward()
+    opt.step()
+    opt_d.step()
+    return loss.item()
 
-## Main section
-task_name = 'fets_mstkdnet_wo_gsm'
-dataset = task_name.split('_')[0]
-config = yaml.load(open(os.path.join('./configs', (dataset + '.yml'))), Loader=yaml.FullLoader)
-init_env('4') 
-loaders = make_data_loaders_divide(config)
-model_full, model_missing = build_MSTKDNet_wo_gsm(inp_dim1 = 4, inp_dim2 = 4)
-model_full    = model_full.cuda()
-model_missing = model_missing.cuda()
-d_style       = get_style_discriminator(num_classes = 128).cuda()
-log_dir = os.path.join(config['path_to_log'], task_name)
-optimizer, scheduler = make_optimizer_double(config, model_full, model_missing)
-losses = get_losses_divide(config)
-weight_content = float(config['weight_content'])
-weight_missing = float(config['weight_mispath'])
-weight_full    = 1 - float(config['weight_mispath'])
-epoch = 0
-saved_model_path = log_dir+'/model_best.pth'
-latest_model_path = log_dir+'/model_last.pth'
-if os.path.exists(latest_model_path):
-    model_full, model_missing, d_style, optimizer, epoch, best_dice = load_old_model(model_full, model_missing, d_style, optimizer, latest_model_path)
-else:
-    best_dice = 0.0
 
-if not os.path.exists(log_dir):
-    os.makedirs(log_dir)  
-
-logger = get_logging(os.path.join(log_dir, 'train&valid.log'))
-
-continue_training = False
-pretrain_full_path = None
-
-criteria = Dice() 
-    
-def train_val(model_full, model_missing, d_style, loaders, optimizer, scheduler, losses, epoch_init=1, best_dice=0.0, pretrain_full_path=None):
-    n_epochs = int(config['epochs'])
-    logger.info(f'Start from epoch {epoch_init} to {n_epochs}')
-    iter_num = 0
-    if pretrain_full_path:
-        pretrain_full_point = torch.load(pretrain_full_path)
-        model_full.load_state_dict(pretrain_full_point["model_full"])
-        # for param in model_full.parameters():
-        #     param.requires_grad = False
-        
-        test_val(model_full, loaders, 14)
-
-    for epoch in range(epoch_init, n_epochs):
-        weight_consistency = get_current_consistency_weight(epoch)
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', default='configs/brats.yml')
+    parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
+    parser.add_argument('--resume', action='store_true')
+    parser.add_argument('--seed', type=int, default=42)
+    args = parser.parse_args()
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    cfg, root = read_config(args.config)
+    root.mkdir(exist_ok=True, parents=True)
+    latest, best = root / 'model_last.pth', root / 'model_best.pth'
+    if not args.resume and (latest.exists() or best.exists()):
+        raise FileExistsError('Use --resume or a new path_to_log to preserve existing checkpoints')
+    loaders = make_data_loaders_divide(cfg)
+    teacher, student = (m.to(args.device) for m in build_MSTKDNet(inp_dim1=4, inp_dim2=4))
+    disc = get_style_discriminator(num_classes=128).to(args.device)
+    opt, scheduler = make_optimizer_double(cfg, teacher, student)
+    opt_d = torch.optim.Adam(disc.parameters(), lr=float(cfg['lr']), betas=(0.9, 0.99))
+    losses = get_losses_divide(cfg)
+    start, best_dice = 0, -1.
+    modules = dict(model_full=teacher, model_missing=student, d_style=disc,
+                   optimizer=opt, optimizer_d=opt_d, scheduler=scheduler)
+    if args.resume:
+        state = torch.load(latest, map_location='cpu', weights_only=True)
+        for key, module in modules.items():
+            module.load_state_dict(state[key])
+        start, best_dice = state['epochs'], state['dice']
+    for epoch in range(start, int(cfg['epochs'])):
+        teacher.train()
+        student.train()
+        disc.train()
+        total = 0.
+        for x, y in loaders['train']:
+            total += train_step(cfg, teacher, student, disc, opt, opt_d, losses,
+                                epoch, x.to(args.device), y.to(args.device))
         scheduler.step()
-        train_loss = 0.0
-
-        dice_wt=0.0
-        dice_et=0.0
-        dice_tc=0.0
-        hd95_wt=0.0
-        hd95_et=0.0
-        hd95_tc=0.0
-        hd95=0.0
-        dice=0.0
-        
-        for phase in ['train', 'eval']:
-            if phase == 'eval' and epoch%10!=0 :
-                continue
-            loader = loaders[phase]
-            total = len(loader)
-            for batch_id, (batch_x, batch_y) in tqdm(enumerate(loader), total=total, desc="Training Batches"):
-                iter_num = iter_num + 1
-                batch_x, batch_y = batch_x.cuda(non_blocking=True), batch_y.cuda(non_blocking=True)
-                with torch.set_grad_enabled(phase == 'train'):
-
-                    #随机缺失模态
-                    rb = random.randint(0, 14)
-                    mask = masks_test[rb]
-                    mask_tensor = torch.tensor(mask, dtype=torch.float32).view(1, 4, 1, 1, 1)
-                    mask_tensor = mask_tensor.cuda(non_blocking=True)
-                    batch_xn = batch_x * mask_tensor
-
-                    seg_f, style_f, content_f,  unetr_fs_f, att_w_f, Gs_f, logit_f = model_full(batch_x[:,0:])
-                    seg_m, style_m, content_m, unetr_fs_m, att_w_m, Gs_m, logit_m = model_missing(batch_xn[:,0:])
-                    loss_dict = losses['co_loss'](config, seg_f, content_f, batch_y, seg_m, content_m, style_f, style_m, epoch)
-                    unnetr_loss = losses['unetr_loss'](unetr_fs_f, unetr_fs_m)
-                    evd_loss = losses['evd_loss'](att_w_f, att_w_m)
-                    slkd_loss = losses['slkd_loss'](logit_f, logit_m, temp=7)
-                    # gsm_loss = losses['gsm_loss'](Gs_f, Gs_m)
-                    loss_dict['loss_Co'] += (unnetr_loss * (0.2) + evd_loss * (1e8) + slkd_loss)
-                    print(f"batch-{batch_id}-CoLoss: {loss_dict['loss_Co']}")                            
-                    print(f"batch-{batch_id}-full_DiceLoss: {loss_dict['loss_dc']} * {weight_full} = {loss_dict['loss_dc'] * weight_full}")
-                    print(f"batch-{batch_id}-missing_DiceLoss: {loss_dict['loss_miss_dc']} * {weight_missing} = {loss_dict['loss_miss_dc'] * weight_missing}")
-                    print(f"batch-{batch_id}-consisLoss: {loss_dict['consistency_loss']} * {weight_consistency} = {loss_dict['consistency_loss'] * weight_consistency}")
-                    # print(f"batch-{batch_id}-content Loss: {loss_dict['content_loss']} * {weight_content} = {loss_dict['content_loss'] * weight_content}")
-                    print(f"batch-{batch_id}-unnetrLoss: {unnetr_loss} * 0.2 = {unnetr_loss * (0.2)}")
-                    print(f"batch-{batch_id}-EVDLoss: {evd_loss} * 10^8 = {evd_loss * (1e8)}")
-                    print(f"batch-{batch_id}-SLKDLoss: {slkd_loss}")
-                    # print(f"batch-{batch_id}-GSMLoss: {gsm_loss}")
-                    
-                    d_style.train()
-                    optimizer_d_style = optim.Adam(d_style.parameters(), lr = float(config['lr']), betas=(0.9, 0.99))
-                    # labels for style adversarial training
-                    source_label = 0
-                    target_label = 1
-
-                    optimizer.zero_grad()
-                    optimizer_d_style.zero_grad()
-                    
-                    # only train. Don't accumulate grads in disciminators
-                    for param in d_style.parameters():
-                        param.requires_grad = False
-
-                    if phase == 'train':
-                        (loss_dict['loss_Co']).backward(retain_graph=True)
-                        train_loss += loss_dict['loss_Co'].item()
-                    
-                    ##################### adversarial training ot fool the discriminator ######################
-                    df_src_main = style_f
-                    df_trg_main = style_m
-                    d_df_out_main = d_style(df_trg_main)
-                    loss_adv_df_trg_main = bce_loss(d_df_out_main, source_label)
-                    loss = 0.0002 * loss_adv_df_trg_main
-                    if phase == 'train':
-                        loss.backward()                    
-                    
-                    ####################### Train discriminator networks ######################################
-                    # enable training mode on discriminator networks
-                    for param in d_style.parameters():
-                        param.requires_grad = True
-                    df_src_main = df_src_main.detach()
-                    d_df_out_main = d_style(df_src_main)
-                    loss_d_feature_main = bce_loss(d_df_out_main, source_label)
-                    if phase == 'train':
-                        loss_d_feature_main.backward()
-                
-                    ####################### train with target ##################################################
-                    df_trg_main = df_trg_main.detach()
-                    d_df_out_main = d_style(df_trg_main)
-                    loss_d_feature_main = bce_loss(d_df_out_main, target_label)
-
-                    if phase == 'train':
-                        loss_d_feature_main.backward()
-
-                
-                num_classes = 4
-
-                if phase == 'train':
-                    optimizer.step()
-                    optimizer_d_style.step()
-                    if (batch_id + 1) % 20 == 0:
-                        print(f'Epoch {epoch+1}>> itteration {batch_id+1}>> training loss>> {train_loss/(batch_id+1)}')
- 
-                else:
-                    wt,et,tc=measure_dice_score(seg_m, batch_y, divide=True)
-                    dice+=(wt+et+tc)/3.0
-                    dice_wt+=wt
-                    dice_et+=et
-                    dice_tc+=tc
-
-                    hdwt,hdet,hdtc= measure_hd95(seg_m, batch_y, divide=True)
-                    hd95+=(hdwt+hdet+hdtc)/3.0
-                    hd95_wt+=hdwt
-                    hd95_et+=hdet
-                    hd95_tc+=hdtc
-
-            if phase == 'train':
-                logger.info(f'Epoch {epoch+1} overall training loss>> {train_loss/(batch_id+1)}')
-                state = {}
-                state['model_full'] = model_full.state_dict()
-                state['model_missing'] = model_missing.state_dict()
-                state['d_style'] = d_style.state_dict()
-                state['optimizer'] = optimizer.state_dict()
-                state['epochs'] = epoch
-                state['dice'] = dice
-                file_name = log_dir + '/model_last.pth'
-                torch.save(state, file_name)
-            else:
-                dice = (dice/(batch_id+1))
-                hd95 = (hd95/(batch_id+1))
-                logger.info(f'Epoch {epoch+1} validation dice score for missing modality whole>> {dice_wt/(batch_id+1)} ,core{dice_tc/(batch_id+1)},enhance{dice_et/(batch_id+1)}')
-                logger.info(f'Epoch {epoch+1} validation hd95 score for missing modality whole>> {hd95_wt/(batch_id+1)} ,core{hd95_tc/(batch_id+1)},enhance{hd95_et/(batch_id+1)}')
-
-                if dice > best_dice:
-                    logger.info('Get the Best Dice Score !!!')
-                    state = {}
-                    state['model_full'] = model_full.state_dict()
-                    state['model_missing'] = model_missing.state_dict()
-                    state['d_style'] = d_style.state_dict()
-                    state['optimizer'] = optimizer.state_dict()
-                    state['epochs'] = epoch
-                    state['dice'] = dice
-                    file_name = log_dir+'/model_best.pth'
-                    torch.save(state, file_name)
-                    best_dice = dice
+        print('Epoch', epoch + 1, 'loss', total / len(loaders['train']))
+        improve = False
+        if (epoch + 1) % 10 == 0 or epoch + 1 == int(cfg['epochs']):
+            scores = evaluate(student, loaders['eval'], args.device)
+            dice = float(np.mean([values[:3] for values in scores.values()]))
+            print('Validation mean Dice across 15 masks and 3 regions', dice)
+            if dice > best_dice:
+                best_dice, improve = dice, True
+        state = {key: module.state_dict() for key, module in modules.items()}
+        state.update(epochs=epoch + 1, dice=best_dice)
+        if improve:
+            torch.save(state, best)
+        torch.save(state, latest)
 
 
-def test_val(model_missing, loaders, rb):
-    iter_num = 0
-    for epoch in range(0,1):
-        train_loss = 0.0
-
-        dice_wt = 0.0
-        dice_et = 0.0
-        dice_tc = 0.0
-        hd95_wt = 0.0
-        hd95_et = 0.0
-        hd95_tc = 0.0
-        hd95 = 0.0
-        dice = 0.0
-
-        for phase in ['eval']:
-            if phase == 'eval' and epoch % 10 != 0:
-                continue
-            loader = loaders[phase]
-            total = len(loader)
-            for batch_id, (batch_x, batch_y) in tqdm(enumerate(loader), total=len(loader), desc="test Batches"):
-                iter_num = iter_num + 1
-                batch_x, batch_y = batch_x.cuda(non_blocking=True), batch_y.cuda(non_blocking=True)
-                with torch.set_grad_enabled(phase == 'train'):
-
-                    # 固定缺失模态
-                    mask = masks_test[rb]
-                    mask_tensor = torch.tensor(mask, dtype=torch.float32).view(1, 4, 1, 1, 1)
-                    mask_tensor = mask_tensor.cuda(non_blocking=True)
-                    batch_xn = batch_x * mask_tensor
-                    seg_m, _, _, _, _, _, _ = model_missing(batch_xn[:, 0:])
-
-                wt, et, tc = measure_dice_score(seg_m, batch_y, divide=True)
-                dice += (wt + et + tc) / 3.0
-                dice_wt += wt
-                dice_et += et
-                dice_tc += tc
-
-                hdwt, hdet, hdtc = measure_hd95(seg_m, batch_y, divide=True)
-                hd95 += (hdwt + hdet + hdtc) / 3.0
-                hd95_wt += hdwt
-                hd95_et += hdet
-                hd95_tc += hdtc
-            dice = (dice/(batch_id+1))
-            hd95 = (hd95/(batch_id+1))
-            logger.critical(f'score type: dice, modality: {mask_name[rb]}, score: {dice_wt/(batch_id+1)}, core score: {dice_tc/(batch_id+1)}, enhance score: {dice_et/(batch_id+1)}')
-            logger.critical (f'score type: hd95, modality: {mask_name[rb]}, score: {hd95_wt/(batch_id+1)}, core score: {hd95_tc/(batch_id+1)}, enhance score: {hd95_et/(batch_id+1)}')
-
-
-train_val(model_full, model_missing, d_style, loaders, optimizer, scheduler, losses, epoch, best_dice, pretrain_full_path)
-for i in range(0,15):
-    test_val(model_missing, loaders, i)
-print('Training process is finished')
+if __name__ == '__main__':
+    main()
